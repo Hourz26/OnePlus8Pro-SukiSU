@@ -4,29 +4,36 @@ on:
   workflow_dispatch:
     inputs:
       suki_branch:
-        description: 'SukiSU 分支 (main = kprobes, builtin-new = 手动hook+SUSFS)'
+        description: 'SukiSU 分支'
         required: true
         default: 'builtin-new'
         type: choice
         options:
           - builtin-new
           - main
+      clang_source:
+        description: 'Clang 来源'
+        required: true
+        default: 'apt'
+        type: choice
+        options:
+          - apt          # Ubuntu 自带 (clang-14) - 最稳
+          - kernelorg    # kernel.org LLVM - 较新
+          - aosp         # AOSP 预编译 - 需要能连 googlesource
 
 jobs:
   build:
     name: Build Kernel with SukiSU
     runs-on: ubuntu-22.04
-    timeout-minutes: 120
+    timeout-minutes: 150
 
     env:
-      DEVICE: instantnoodlep
       KERNEL_REPO: https://github.com/LineageOS/android_kernel_oneplus_sm8250
       KERNEL_BRANCH: lineage-24.0
       DEFCONFIG: vendor/kona-perf_defconfig
       ARCH: arm64
-      SUBARCH: arm64
       SUKI_BRANCH: ${{ github.event.inputs.suki_branch }}
-      CLANG_VERSION: clang-r596125
+      CLANG_SOURCE: ${{ github.event.inputs.clang_source }}
 
     steps:
       - name: 检出仓库
@@ -46,43 +53,101 @@ jobs:
             build-essential bc bison flex libssl-dev libelf-dev \
             git zip unzip curl wget python3 python-is-python3 \
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
-            ccache rsync cpio
+            ccache rsync cpio lld llvm
+          echo "=== 基础 clang ==="
+          clang --version || true
 
-      - name: 下载 Clang r596125
+      - name: 准备 Clang (apt)
+        if: env.CLANG_SOURCE == 'apt'
         run: |
-          mkdir -p ${{ github.workspace }}/clang
-          cd ${{ github.workspace }}/clang
-          echo "正在下载 $CLANG_VERSION ..."
-          wget -q "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/${CLANG_VERSION}.tar.gz" -O clang.tar.gz
-          tar -xzf clang.tar.gz
-          rm clang.tar.gz
-          ./bin/clang --version
+          echo "使用 Ubuntu 自带 LLVM"
+          sudo apt-get install -y clang
+          clang --version
+          which clang ld.lld llvm-ar llvm-strip
+
+      - name: 准备 Clang (kernel.org)
+        if: env.CLANG_SOURCE == 'kernelorg'
+        run: |
+          mkdir -p ${{ github.workspace }}/toolchain
+          cd ${{ github.workspace }}/toolchain
+          echo "下载 kernel.org LLVM 16.0.6 ..."
+          wget -q --tries=3 --timeout=60 \
+            "https://cdn.kernel.org/pub/tools/llvm/files/llvm-16.0.6-x86_64.tar.xz" \
+            -O llvm.tar.xz || echo "16.0.6 失败，试其他版本"
+          if [ ! -s llvm.tar.xz ]; then
+            for v in 15.0.7 14.0.6 17.0.6; do
+              echo "尝试 $v ..."
+              wget -q --tries=2 --timeout=60 \
+                "https://cdn.kernel.org/pub/tools/llvm/files/llvm-${v}-x86_64.tar.xz" \
+                -O llvm.tar.xz && [ -s llvm.tar.xz ] && break
+            done
+          fi
+          ls -lh llvm.tar.xz
+          tar -xf llvm.tar.xz
+          ls -d llvm-*/
+          LLVM_DIR=$(ls -d llvm-*/ | head -1)
+          echo "${{ github.workspace }}/toolchain/${LLVM_DIR}bin" >> $GITHUB_PATH
+          ${{ github.workspace }}/toolchain/${LLVM_DIR}bin/clang --version
+
+      - name: 准备 Clang (AOSP)
+        if: env.CLANG_SOURCE == 'aosp'
+        run: |
+          mkdir -p ${{ github.workspace }}/toolchain/clang
+          cd ${{ github.workspace }}/toolchain/clang
+          FOUND=""
+          for v in clang-r487747c clang-r450784d clang-r428724 clang-r416183b clang-r383902 clang-r365631c; do
+            echo "尝试 $v ..."
+            if wget -q --tries=2 --timeout=90 \
+              "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/${v}.tar.gz" \
+              -O c.tar.gz && [ -s c.tar.gz ]; then
+              SIZE=$(stat -c%s c.tar.gz)
+              echo "  $v 下载成功 ($SIZE bytes)"
+              if [ "$SIZE" -gt 1000000 ]; then
+                FOUND="$v"
+                tar -xzf c.tar.gz
+                rm c.tar.gz
+                break
+              fi
+            fi
+            rm -f c.tar.gz
+          done
+          if [ -z "$FOUND" ]; then
+            echo "::error::所有 AOSP clang 版本都下载失败"
+            exit 1
+          fi
+          echo "使用 $FOUND"
+          echo "${{ github.workspace }}/toolchain/clang/bin" >> $GITHUB_PATH
+          ${{ github.workspace }}/toolchain/clang/bin/clang --version
 
       - name: 克隆内核源码
         run: |
           cd ${{ github.workspace }}
-          git clone --depth=1 --branch ${KERNEL_BRANCH} \
-            ${KERNEL_REPO} kernel
-          cd kernel
-          git log --oneline -1
+          for i in 1 2 3; do
+            echo "=== 第 $i 次尝试克隆 ==="
+            if git clone --depth=1 --branch ${KERNEL_BRANCH} ${KERNEL_REPO} kernel; then
+              break
+            fi
+            rm -rf kernel
+            sleep 10
+          done
+          cd kernel && git log --oneline -1
 
       - name: 集成 SukiSU
         run: |
           cd ${{ github.workspace }}/kernel
-          echo "使用分支: ${SUKI_BRANCH}"
+          echo "分支: ${SUKI_BRANCH}"
           curl -LSs "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/raw/branch/main/kernel/setup.sh" \
             | bash -s ${SUKI_BRANCH}
-          echo "=== 检查集成结果 ==="
-          ls -la drivers/kernelsu 2>/dev/null || echo "!! kernelsu 目录不存在"
-          grep -n "kernelsu" drivers/Makefile || echo "!! Makefile 未添加"
+          echo "=== 集成结果 ==="
+          ls drivers/kernelsu >/dev/null 2>&1 && echo "OK: drivers/kernelsu 存在" || { echo "FAIL: 无 kernelsu 目录"; exit 1; }
+          grep -q "kernelsu" drivers/Makefile && echo "OK: Makefile 已修改" || { echo "FAIL: Makefile 未修改"; exit 1; }
 
       - name: 配置 SukiSU 选项
         run: |
           cd ${{ github.workspace }}/kernel
-          DEFCONFIG_PATH="arch/${ARCH}/configs/${DEFCONFIG}"
+          CFG="arch/${ARCH}/configs/${DEFCONFIG}"
+          [ -f "$CFG" ] || { echo "::error::defconfig 不存在: $CFG"; ls arch/arm64/configs/vendor/; exit 1; }
 
-          echo "=== 修改 $DEFCONFIG_PATH ==="
-          # 基础 KSU 开关
           {
             echo ""
             echo "# === SukiSU Nova ==="
@@ -90,17 +155,12 @@ jobs:
             echo "CONFIG_KSU_MANUAL_SU=y"
             echo "CONFIG_KSU_FEATURE_SULOG=y"
             echo "CONFIG_KSU_FEATURE_ADBROOT=y"
-          } >> "$DEFCONFIG_PATH"
+          } >> "$CFG"
 
-          # builtin 分支额外选项
           if [ "${SUKI_BRANCH}" = "builtin-new" ]; then
             {
-              echo ""
-              echo "# === SUSFS 隐藏增强 ==="
               echo "CONFIG_KSU_HACK_ARM64_BRANCH_LINK=y"
               echo "CONFIG_KSU_LSM_SECURITY_HOOKS=y"
-              echo ""
-              echo "# SUSFS 核心"
               echo "CONFIG_KSU_SUSFS=y"
               echo "CONFIG_KSU_SUSFS_SUS_PATH=y"
               echo "CONFIG_KSU_SUSFS_SUS_MOUNT=y"
@@ -111,20 +171,21 @@ jobs:
               echo "CONFIG_KSU_SUSFS_OPEN_REDIRECT=y"
               echo "CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y"
               echo "CONFIG_KSU_SUSFS_ENABLE_LOG=y"
-            } >> "$DEFCONFIG_PATH"
+            } >> "$CFG"
           fi
 
-          echo "=== 尾部配置 ==="
-          tail -20 "$DEFCONFIG_PATH"
+          echo "=== 配置尾部 ==="
+          tail -25 "$CFG"
 
       - name: 编译内核
         run: |
           cd ${{ github.workspace }}/kernel
-          export PATH="${{ github.workspace }}/clang/bin:$PATH"
+          echo "=== 工具链 ==="
+          which clang && clang --version | head -2
+
           export ARCH=arm64
           export SUBARCH=arm64
           export CROSS_COMPILE=aarch64-linux-gnu-
-          export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
           export CC=clang
           export LD=ld.lld
           export AR=llvm-ar
@@ -135,51 +196,68 @@ jobs:
           export LLVM=1
           export LLVM_IAS=1
 
-          echo "=== 生成 .config ==="
-          make O=out ARCH=arm64 ${DEFCONFIG}
+          # 老内核 + 新 clang 的常见问题：关掉 -Werror
+          export KCFLAGS="-Wno-error"
 
-          echo "=== 检查 KSU 配置 ==="
-          grep -E "CONFIG_KSU" out/.config || echo "!! KSU 配置未生效"
+          echo "=== 生成 defconfig ==="
+          make O=out ARCH=arm64 ${DEFCONFIG} 2>&1 | tail -20
 
-          echo "=== 开始编译 ==="
+          if [ -f out/.config ]; then
+            echo "=== KSU 配置检查 ==="
+            grep -E "^CONFIG_KSU" out/.config | head -20 || echo "!! 无 KSU 配置"
+          else
+            echo "::error::defconfig 生成失败"
+            exit 1
+          fi
+
+          echo "=== 编译开始 $(date) ==="
           make -j$(nproc) O=out ARCH=arm64 \
             CC=clang LD=ld.lld LLVM=1 LLVM_IAS=1 \
+            KCFLAGS="-Wno-error" \
             2>&1 | tee build.log
 
-          echo "=== 编译产物 ==="
-          ls -lh out/arch/arm64/boot/Image
+          BUILD_RC=${PIPESTATUS[0]}
+          echo "=== 编译结束 $(date), rc=$BUILD_RC ==="
+
+          if [ -f out/arch/arm64/boot/Image ]; then
+            ls -lh out/arch/arm64/boot/Image
+          else
+            echo "::error::未生成 Image"
+            tail -60 build.log
+            exit 1
+          fi
 
       - name: 打包 AnyKernel3
         if: success()
         run: |
           cd ${{ github.workspace }}
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git anykernel
-
           cd anykernel
-          rm -rf .git .github
+          rm -rf .git .github docs
           cp ${{ github.workspace }}/kernel/out/arch/arm64/boot/Image ./Image
-          sed -i "s/kernel.string=.*/kernel.string=SukiSU-${SUKI_BRANCH}-LineageOS24.0/g" anykernel.sh
-          sed -i "s/device.name1=.*/device.name1=instantnoodlep/g" anykernel.sh
-
+          sed -i "s/^kernel.string=.*/kernel.string=SukiSU-${SUKI_BRANCH}/" anykernel.sh || true
+          sed -i "s/^device.name1=.*/device.name1=instantnoodlep/" anykernel.sh || true
+          grep -E "kernel.string|device.name1" anykernel.sh
           cd ..
-          zip -r9 AnyKernel3-SukiSU-${SUKI_BRANCH}-$(date +%Y%m%d).zip anykernel/*
-          ls -lh *.zip
+          zip -r9 "AnyKernel3-SukiSU-${SUKI_BRANCH}-$(date +%Y%m%d-%H%M).zip" anykernel/*
 
       - name: 上传产物
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: kernel-Image
+          name: kernel-output
           path: |
             kernel/out/arch/arm64/boot/Image
             AnyKernel3-*.zip
           retention-days: 30
 
-      - name: 上传构建日志
+      - name: 上传日志
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: build-log
-          path: kernel/build.log
+          path: |
+            kernel/build.log
+            kernel/out/.config
           retention-days: 7
           if-no-files-found: ignore
