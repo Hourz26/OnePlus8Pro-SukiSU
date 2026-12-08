@@ -94,28 +94,29 @@ jobs:
         run: |
           mkdir -p ${{ github.workspace }}/toolchain/clang
           cd ${{ github.workspace }}/toolchain/clang
+          # 探测确认：AOSP 仓库现存唯一版本是 clang-r547379
           FOUND=""
-          for v in clang-r487747c clang-r450784d clang-r428724 clang-r416183b clang-r383902 clang-r365631c; do
+          for v in clang-r547379; do
             echo "尝试 $v ..."
-            if wget -q --tries=2 --timeout=90 \
-              "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/${v}.tar.gz" \
-              -O c.tar.gz && [ -s c.tar.gz ]; then
-              SIZE=$(stat -c%s c.tar.gz)
-              echo "  $v 下载成功 ($SIZE bytes)"
-              if [ "$SIZE" -gt 1000000 ]; then
-                FOUND="$v"
-                tar -xzf c.tar.gz
-                rm c.tar.gz
-                break
-              fi
+            URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/${v}.tar.gz"
+            CODE=$(curl -sS -o c.tar.gz -w "%{http_code}" --max-time 300 "$URL" 2>/dev/null || echo "ERR")
+            SIZE=$(stat -c%s c.tar.gz 2>/dev/null || echo 0)
+            echo "  HTTP=$CODE size=$SIZE"
+            if [ "$CODE" = "200" ] && [ "$SIZE" -gt 1000000 ]; then
+              FOUND="$v"
+              tar -xzf c.tar.gz
+              rm -f c.tar.gz
+              break
             fi
             rm -f c.tar.gz
           done
           if [ -z "$FOUND" ]; then
-            echo "::error::所有 AOSP clang 版本都下载失败"
-            exit 1
+            echo "::warning::AOSP clang 不可用，回退到 Ubuntu clang"
+            sudo apt-get install -y clang
+            clang --version
+            exit 0
           fi
-          echo "使用 $FOUND"
+          echo "✅ 使用 $FOUND"
           echo "${{ github.workspace }}/toolchain/clang/bin" >> $GITHUB_PATH
           ${{ github.workspace }}/toolchain/clang/bin/clang --version
 
