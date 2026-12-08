@@ -1,0 +1,37 @@
+name: Probe Clang Availability
+
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: 探测各 Clang 源
+        run: |
+          echo "=========== 1. AOSP googlesource ==========="
+          for v in clang-r596125 clang-r547379 clang-r510928 clang-r487747c clang-r450784d clang-r428724 clang-r416183b clang-r383902; do
+            URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/${v}.tar.gz"
+            CODE=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 20 -I "$URL" 2>/dev/null || echo "ERR")
+            SIZE=$(curl -sS -o /dev/null -w "%{size_download}" --max-time 8 -r 0-1023 "$URL" 2>/dev/null || echo "0")
+            echo "  $v : HTTP=$CODE probe_bytes=$SIZE"
+          done
+
+          echo ""
+          echo "=========== 2. LineageOS prebuilt 仓库 ==========="
+          for repo in android_prebuilts_clang_host_linux-x86 android_prebuilts_clang_lineage-24.0; do
+            CODE=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 15 "https://api.github.com/repos/LineageOS/$repo" 2>/dev/null || echo ERR)
+            echo "  $repo : HTTP=$CODE"
+          done
+
+          echo ""
+          echo "=========== 3. kernel.org LLVM ==========="
+          curl -sS --max-time 20 "https://cdn.kernel.org/pub/tools/llvm/" 2>/dev/null | grep -oE 'llvm-[0-9.]+\.tar\.xz' | head -8 || echo "  列表获取失败"
+
+          echo ""
+          echo "=========== 4. Ubuntu 自带 clang ==========="
+          clang --version 2>/dev/null | head -2 || echo "  无"
+          echo ""
+          echo "=========== 5. AOSP 仓库目录列表 ==========="
+          curl -sS --max-time 25 "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+/refs/heads/main?format=JSON" 2>/dev/null \
+            | sed 's/^)]}.//' | grep -oE '"name": "clang-r[0-9a-z]+"' | tail -15 || echo "  列表获取失败"
