@@ -1,0 +1,81 @@
+name: Quick SUSFS Patch Test (No Compile)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test-patch:
+    name: Test SUSFS Patch Application
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git patch dos2unix
+
+      - name: Clone kernel (shallow)
+        run: |
+          git clone --depth=1 -b lineage-24.0 \
+            https://github.com/LineageOS/android_kernel_oneplus_sm8250.git kernel
+          cd kernel
+          echo "KERNEL_VERSION=$(head -n 3 Makefile | grep -E '^(VERSION|PATCHLEVEL)' | awk '{print $3}' | paste -sd '.')"
+
+      - name: Apply main SUSFS patch
+        run: |
+          cd kernel
+          cp ${{ github.workspace }}/Patches/Patch/susfs_patch_to_4.19.patch ./
+          echo "=== Applying main patch ==="
+          patch -p1 --dry-run < susfs_patch_to_4.19.patch 2>&1 | tail -60 || true
+          echo ""
+          echo "=== Real apply ==="
+          patch -p1 < susfs_patch_to_4.19.patch 2>&1 | tail -40 || true
+          echo ""
+          echo "=== Rejected files ==="
+          find . -name "*.rej" | tee /tmp/rej-list.txt
+          echo ""
+          echo "=== Rej count: $(wc -l < /tmp/rej-list.txt) ==="
+
+      - name: Show rej contents
+        run: |
+          cd kernel
+          for f in $(find . -name "*.rej"); do
+            echo "========== $f =========="
+            cat "$f"
+            echo ""
+          done
+
+      - name: Apply fix patch
+        if: hashFiles('susfs_fixed_lineageos.patch') != ''
+        run: |
+          cd kernel
+          cp ${{ github.workspace }}/susfs_fixed_lineageos.patch ./
+          echo "=== Applying fix patch ==="
+          patch -p1 < susfs_fixed_lineageos.patch 2>&1 || true
+          echo ""
+          echo "=== Remaining rej after fix ==="
+          find . -name "*.rej" | tee /tmp/rej2.txt
+          echo "Count: $(wc -l < /tmp/rej2.txt)"
+
+      - name: Verify susfs files exist
+        run: |
+          cd kernel
+          echo "=== Key files check ==="
+          for f in fs/susfs.c include/linux/susfs.h include/linux/susfs_def.h; do
+            if [ -f "$f" ]; then
+              echo "✅ $f ($(wc -l < $f) lines)"
+            else
+              echo "❌ $f MISSING"
+            fi
+          done
+          echo ""
+          echo "=== namespace.c susfs refs ==="
+          grep -c "CONFIG_KSU_SUSFS" fs/namespace.c || echo "0"
+          echo "=== super.c susfs refs ==="
+          grep -c "CONFIG_KSU_SUSFS" fs/super.c || echo "0"
+          echo "=== task_mmu.c susfs refs ==="
+          grep -c "CONFIG_KSU_SUSFS" fs/proc/task_mmu.c || echo "0"

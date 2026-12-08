@@ -1,0 +1,78 @@
+--- a/fs/namespace.c
++++ b/fs/namespace.c
+@@ -20,6 +20,9 @@
+ #include <linux/bootmem.h>
+ #include <linux/task_work.h>
+ #include <linux/sched/task.h>
++#ifdef CONFIG_KSU_SUSFS
++#include <linux/susfs_def.h>
++#endif // #ifdef CONFIG_KSU_SUSFS
+ #include <linux/fs_context.h>
+ 
+ #include "pnode.h"
+@@ -24,6 +27,15 @@
+ #include "pnode.h"
+ #include "internal.h"
+ 
++#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
++extern bool susfs_is_current_ksu_domain(void);
++extern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;
++
++#define CL_COPY_MNT_NS BIT(25) /* used by copy_mnt_ns() */
++
++#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
++
+ /* Maximum number of mounts in a mount namespace */
+ unsigned int sysctl_mount_max __read_mostly = 100000;
+ 
+--- a/fs/super.c
++++ b/fs/super.c
+@@ -33,6 +33,9 @@
+ #include <linux/fsnotify.h>
+ #include <linux/lockdep.h>
+ #include <linux/user_namespace.h>
++#ifdef CONFIG_KSU_SUSFS
++#include <linux/susfs_def.h>
++#endif // #ifdef CONFIG_KSU_SUSFS
+ #include <linux/fs_context.h>
+ #include "internal.h"
+ 
+--- a/fs/super.c
++++ b/fs/super.c
+@@ -38,6 +38,12 @@
+ #include "internal.h"
+ 
++#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
++extern bool susfs_is_current_ksu_domain(void);
++extern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;
++#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
++
+ static int thaw_super_locked(struct super_block *sb);
+ 
+ static LIST_HEAD(super_blocks);
+--- a/fs/proc/task_mmu.c
++++ b/fs/proc/task_mmu.c
+@@ -1545,6 +1545,11 @@ static ssize_t pagemap_read(struct file *file, char __user *buf,
+ 	unsigned long end;
+ 
+ 	pm.pos = 0;
+ 	end = (start_vaddr + PAGEMAP_WALK_SIZE) & PAGEMAP_WALK_MASK;
+ 	/* overflow ? */
+ 	if (end < start_vaddr || end > end_vaddr)
+ 		end = end_vaddr;
+ 	ret = mmap_read_lock_killable(mm);
+ 	if (ret)
+ 		goto out_free;
++#ifdef CONFIG_KSU_SUSFS_SUS_MAP
++	{
++		struct vm_area_struct *vma_sus = find_vma(mm, start_vaddr);
++		if (vma_sus && vma_sus->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma_sus->vm_file))) {
++			mmap_read_unlock(mm);
++			start_vaddr = end;
++			continue;
++		}
++	}
++#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP
+ 	ret = walk_page_range(start_vaddr, end, &pagemap_walk);
+ 	mmap_read_unlock(mm);
+ 	start_vaddr = end;
